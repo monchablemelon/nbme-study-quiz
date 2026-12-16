@@ -310,6 +310,10 @@ ANSWER_COMPONENT_HTML = r"""
     let localCrossedLetters = new Set();
     let locallyAnswered = false;
     let answerPending = false;
+    // Tracks the latest answer event acknowledged by Python. A wrong
+    // answer must unlock the choices only after its database write and
+    // feedback state have been processed.
+    let lastAcknowledgedRevision = null;
 
     function crossoutStorageKey(identity) {
         return "nbme_quiz_crossouts:" + identity;
@@ -436,6 +440,10 @@ ANSWER_COMPONENT_HTML = r"""
 
         // Keep the local Set when Streamlit rerenders the same question.
         // Only load/reset the marks when a different question is shown.
+        const responseRevision = Number(
+            currentArgs.answer_response_revision || 0
+        );
+
         if (questionIdentity !== activeQuestionIdentity) {
             activeQuestionIdentity = questionIdentity;
             localCrossedLetters = loadCrossouts(
@@ -443,11 +451,15 @@ ANSWER_COMPONENT_HTML = r"""
                 currentArgs.crossed_letters
             );
             locallyAnswered = false;
+            answerPending = false;
+            lastAcknowledgedRevision = responseRevision;
+        } else if (responseRevision !== lastAcknowledgedRevision) {
+            // Python increments this value only after it has processed
+            // the answer and saved the attempt. This explicit changed
+            // component argument guarantees an acknowledgement render.
+            answerPending = false;
+            lastAcknowledgedRevision = responseRevision;
         }
-
-        // This is reset after the component has reported an answer and
-        // Streamlit has sent the next render message.
-        answerPending = false;
 
         const crossedLetters = localCrossedLetters;
         const answeredCorrectly = (
@@ -2188,6 +2200,11 @@ def initialize_quiz_state():
         "current_question_stats_key": None,
         "current_question_stats": None,
 
+        # Incremented after every successfully processed answer click.
+        # The custom component uses it to unlock the choices again after
+        # an incorrect answer without requiring an extra manual rerun.
+        "answer_response_revision": 0,
+
         # Flagging / admin. Flags are stored as
         # (bank_id, question_number) tuples since question
         # numbers can repeat across different banks.
@@ -3194,6 +3211,7 @@ else:
         question_identity=(
             f"{st.session_state.participant_id}_{component_key}"
         ),
+        answer_response_revision=st.session_state.answer_response_revision,
         key=component_key,
         default={
             "event_id": None,
@@ -3346,6 +3364,13 @@ else:
 
                     if st.session_state.wrong_answer_streak >= 2:
                         st.session_state.meltdown_popup = True
+
+                # This changes a component argument on the automatic
+                # rerun caused by setComponentValue. The iframe then
+                # receives a definite acknowledgement and clears its
+                # pending-click guard. Without this, an incorrect first
+                # answer can leave answerPending stuck at True.
+                st.session_state.answer_response_revision += 1
 
             # Right-click cross-outs are handled entirely inside the
             # browser component. They are included in the next answer
