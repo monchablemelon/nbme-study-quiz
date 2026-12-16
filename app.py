@@ -303,6 +303,50 @@ ANSWER_COMPONENT_HTML = r"""
     let currentTheme = {};
     let eventCounter = 0;
 
+    // Cross-outs are deliberately kept in the browser. Sending a
+    // Streamlit component value for every right-click would trigger a
+    // complete Python rerun even though no quiz data has changed.
+    let activeQuestionIdentity = null;
+    let localCrossedLetters = new Set();
+    let locallyAnswered = false;
+    let answerPending = false;
+
+    function crossoutStorageKey(identity) {
+        return "nbme_quiz_crossouts:" + identity;
+    }
+
+    function loadCrossouts(identity, fallbackLetters) {
+        try {
+            const stored = window.sessionStorage.getItem(
+                crossoutStorageKey(identity)
+            );
+
+            if (stored !== null) {
+                const parsed = JSON.parse(stored);
+                if (Array.isArray(parsed)) {
+                    return new Set(parsed);
+                }
+            }
+        } catch (error) {
+            // Storage may be unavailable in some browser contexts.
+        }
+
+        return new Set(
+            Array.isArray(fallbackLetters) ? fallbackLetters : []
+        );
+    }
+
+    function saveCrossouts(identity, letters) {
+        try {
+            window.sessionStorage.setItem(
+                crossoutStorageKey(identity),
+                JSON.stringify(Array.from(letters))
+            );
+        } catch (error) {
+            // The cross-outs still work for the lifetime of this iframe.
+        }
+    }
+
     function sendToStreamlit(value) {
         window.parent.postMessage(
             {
@@ -386,16 +430,29 @@ ANSWER_COMPONENT_HTML = r"""
             ? currentArgs.options
             : [];
 
-        const crossedLetters = new Set(
-            Array.isArray(currentArgs.crossed_letters)
-                ? currentArgs.crossed_letters
-                : []
+        const questionIdentity = String(
+            currentArgs.question_identity || ""
         );
 
-        const answeredCorrectly = Boolean(
-            currentArgs.current_correct
-        );
+        // Keep the local Set when Streamlit rerenders the same question.
+        // Only load/reset the marks when a different question is shown.
+        if (questionIdentity !== activeQuestionIdentity) {
+            activeQuestionIdentity = questionIdentity;
+            localCrossedLetters = loadCrossouts(
+                questionIdentity,
+                currentArgs.crossed_letters
+            );
+            locallyAnswered = false;
+        }
 
+        // This is reset after the component has reported an answer and
+        // Streamlit has sent the next render message.
+        answerPending = false;
+
+        const crossedLetters = localCrossedLetters;
+        const answeredCorrectly = (
+            Boolean(currentArgs.current_correct) || locallyAnswered
+        );
         const correctLetter = currentArgs.correct_letter || null;
 
         root.replaceChildren();
@@ -416,6 +473,7 @@ ANSWER_COMPONENT_HTML = r"""
 
             button.type = "button";
             button.className = "answer-choice";
+            button.dataset.letter = letter;
             button.setAttribute("aria-label", letter + ". " + text);
 
             if (answeredCorrectly) {
@@ -454,8 +512,28 @@ ANSWER_COMPONENT_HTML = r"""
              * crossing it out is purely a visual aid.
              */
             button.addEventListener("click", function () {
-                if (answeredCorrectly) {
+                if (answeredCorrectly || answerPending) {
                     return;
+                }
+
+                answerPending = true;
+
+                // Correctness is already known by this component, so
+                // give immediate visual feedback without waiting for a
+                // second Python rerun to repaint the buttons.
+                if (letter === correctLetter) {
+                    locallyAnswered = true;
+
+                    root.querySelectorAll(".answer-choice").forEach(
+                        function (choice) {
+                            choice.disabled = true;
+
+                            if (choice.dataset.letter === correctLetter) {
+                                choice.classList.remove("crossed-out");
+                                choice.classList.add("correct-answer");
+                            }
+                        }
+                    );
                 }
 
                 sendInteraction(
@@ -491,13 +569,9 @@ ANSWER_COMPONENT_HTML = r"""
                     nowCrossed
                 );
 
-                sendInteraction(
-                    "toggle_crossout",
-                    letter,
-                    crossedLetters
-                );
-
-                setFrameHeight();
+                // No component message is sent here: right-click only
+                // changes local presentation and must not rerun Python.
+                saveCrossouts(activeQuestionIdentity, crossedLetters);
             });
 
             root.appendChild(button);
@@ -1485,6 +1559,8 @@ def reset_participant_progress(participant_id, bank_id):
         current_cycle + 1
     )
 
+    get_bank_progress_summary.clear(participant_id, bank_id)
+
 
 def start_queue_in_session(participant_id, bank_id):
 
@@ -1515,6 +1591,9 @@ def start_queue_in_session(participant_id, bank_id):
     st.session_state.flash_type = None
     st.session_state.wrong_answer_streak = 0
     st.session_state.meltdown_popup = False
+
+    # The sidebar summary is cached, but this bank has just been reloaded.
+    get_bank_progress_summary.clear(participant_id, bank_id)
 
 
 def start_hardest_queue_in_session(participant_id):
@@ -1557,6 +1636,7 @@ def start_hardest_queue_in_session(participant_id):
 # PERSONAL INCORRECT-QUESTION REVIEW (ACROSS ALL BANKS)
 # ============================================================
 
+@st.cache_data(ttl=30, show_spinner=False)
 def get_missed_questions(participant_id):
     """Find every available question this user has answered incorrectly
     at least once, including mistakes from previous cycles and practice.
@@ -1621,10 +1701,17 @@ def start_missed_queue_in_session(participant_id):
     st.session_state.meltdown_popup = False
 
 
+def start_missed_practice_from_review():
+    """Start the missed-question deck and return to the quiz view."""
+    start_missed_queue_in_session(st.session_state.participant_id)
+    st.session_state.main_section = "📝 Quiz"
+
+
 # ============================================================
 # SIDEBAR PROGRESS SUMMARY (used for every bank's subpanel)
 # ============================================================
 
+@st.cache_data(ttl=30, show_spinner=False)
 def get_bank_progress_summary(participant_id, bank_id):
 
     bank_questions = BANKS_BY_ID[bank_id]["questions"]
@@ -1658,80 +1745,136 @@ def get_bank_progress_summary(participant_id, bank_id):
 # DATABASE FUNCTIONS — STATISTICS
 # ============================================================
 
+@st.cache_data(ttl=120, show_spinner=False)
 def get_question_stats(
     participant_id,
     bank_id,
     question_number
 ):
     """
-    Get historical statistics for ONE specific question in ONE
-    specific bank, both for this user (across all their cycles)
-    and globally.
+    Get historical statistics for one question.
+
+    The normal path retrieves the question's answer rows in one paged
+    query, then calculates both personal and global statistics locally.
+    This replaces three separate round trips for every new question.
+    The fallback retains the original count-query approach in case the
+    configured Supabase key cannot read the complete answer rows.
     """
-
-    response = (
-        supabase
-        .table("answer_logs")
-        .select("selected_letter, is_correct")
-        .eq("participant_id", participant_id)
-        .eq("bank_id", bank_id)
-        .eq("question_number", question_number)
-        .execute()
-    )
-
-    rows = response.data or []
-
-    attempts = len(rows)
-
-    correct = sum(
-        1
-        for row in rows
-        if row.get("is_correct") is True
-    )
 
     answer_counts = {
         "A": 0,
         "B": 0,
         "C": 0,
         "D": 0,
-        "E": 0
+        "E": 0,
     }
 
-    for row in rows:
+    attempts = 0
+    correct = 0
+    global_attempts = 0
+    global_correct = 0
 
-        letter = row.get("selected_letter")
+    try:
+        page_size = 1000
+        offset = 0
 
-        if letter in answer_counts:
-            answer_counts[letter] += 1
+        while True:
+            response = (
+                supabase
+                .table("answer_logs")
+                .select("participant_id, selected_letter, is_correct")
+                .eq("bank_id", bank_id)
+                .eq("question_number", question_number)
+                .order("answered_at", desc=False)
+                .range(offset, offset + page_size - 1)
+                .execute()
+            )
+
+            rows = response.data or []
+
+            for row in rows:
+                global_attempts += 1
+                is_row_correct = row.get("is_correct") is True
+
+                if is_row_correct:
+                    global_correct += 1
+
+                if row.get("participant_id") == participant_id:
+                    attempts += 1
+
+                    if is_row_correct:
+                        correct += 1
+
+                    letter = row.get("selected_letter")
+                    if letter in answer_counts:
+                        answer_counts[letter] += 1
+
+            if len(rows) < page_size:
+                break
+
+            offset += page_size
+
+    except Exception:
+        # If table policies prevent reading all participants' rows,
+        # fall back to the original personal query plus two exact counts.
+        answer_counts = {
+            "A": 0,
+            "B": 0,
+            "C": 0,
+            "D": 0,
+            "E": 0,
+        }
+        attempts = 0
+        correct = 0
+
+        personal_response = (
+            supabase
+            .table("answer_logs")
+            .select("selected_letter, is_correct")
+            .eq("participant_id", participant_id)
+            .eq("bank_id", bank_id)
+            .eq("question_number", question_number)
+            .execute()
+        )
+
+        personal_rows = personal_response.data or []
+        attempts = len(personal_rows)
+        correct = sum(
+            1 for row in personal_rows
+            if row.get("is_correct") is True
+        )
+
+        for row in personal_rows:
+            letter = row.get("selected_letter")
+            if letter in answer_counts:
+                answer_counts[letter] += 1
+
+        global_response = (
+            supabase
+            .table("answer_logs")
+            .select("*", count="exact", head=True)
+            .eq("bank_id", bank_id)
+            .eq("question_number", question_number)
+            .execute()
+        )
+        global_attempts = global_response.count or 0
+
+        global_correct_response = (
+            supabase
+            .table("answer_logs")
+            .select("*", count="exact", head=True)
+            .eq("bank_id", bank_id)
+            .eq("question_number", question_number)
+            .eq("is_correct", True)
+            .execute()
+        )
+        global_correct = global_correct_response.count or 0
 
     user_accuracy = (
         correct / attempts * 100
         if attempts
         else 0
     )
-
-    global_response = (
-        supabase
-        .table("answer_logs")
-        .select("*", count="exact", head=True)
-        .eq("bank_id", bank_id)
-        .eq("question_number", question_number)
-        .execute()
-    )
-
-    global_attempts = global_response.count or 0
-
-    global_correct_response = (
-        supabase
-        .table("answer_logs")
-        .select("*", count="exact", head=True)
-        .eq("bank_id", bank_id)
-        .eq("question_number", question_number)
-        .eq("is_correct", True)
-        .execute()
-    )
-
-    global_correct = global_correct_response.count or 0
 
     global_accuracy = (
         global_correct / global_attempts * 100
@@ -1975,6 +2118,11 @@ def remove_question_everywhere(bank_id, question_number):
         # what actually matters.
         pass
 
+    # The available banks/questions have changed, so refresh cached
+    # review and progress summaries on the next render.
+    get_missed_questions.clear()
+    get_bank_progress_summary.clear()
+
 
 def drop_question_from_session(question_number):
     """
@@ -2036,6 +2184,10 @@ def initialize_quiz_state():
         # This also resets the answer-choice visual marks.
         "queue_instance_id": 0,
 
+        # Cached statistics for the question currently on screen.
+        "current_question_stats_key": None,
+        "current_question_stats": None,
+
         # Flagging / admin. Flags are stored as
         # (bank_id, question_number) tuples since question
         # numbers can repeat across different banks.
@@ -2052,87 +2204,22 @@ def initialize_quiz_state():
 initialize_quiz_state()
 
 
-# ============================================================
-# ANSWER FLASH
-# ============================================================
-
-if st.session_state.get("flash_type"):
-
-    if st.session_state.flash_type == "correct":
-        flash_color = "rgba(0, 200, 0, 0.40)"
+def advance_to_next_question():
+    """Advance the quiz before Streamlit renders the next page run."""
+    if (
+        st.session_state.current_index
+        >= len(st.session_state.questions) - 1
+    ):
+        st.session_state.quiz_complete = True
     else:
-        flash_color = "rgba(255, 0, 0, 0.40)"
+        st.session_state.current_index += 1
 
-    st.markdown(
-        f"""
-        <style>
-
-        @keyframes answerFlash {{
-            0% {{ opacity: 0; }}
-            20% {{ opacity: 1; }}
-            60% {{ opacity: 1; }}
-            100% {{ opacity: 0; }}
-        }}
-
-        .answer-flash {{
-            position: fixed;
-            top: 0;
-            left: 0;
-            width: 100vw;
-            height: 100vh;
-            background: {flash_color};
-            z-index: 999999;
-            pointer-events: none;
-            animation: answerFlash 0.65s ease-out forwards;
-        }}
-
-        </style>
-
-        <div class="answer-flash"></div>
-        """,
-        unsafe_allow_html=True
-    )
-
+    st.session_state.current_correct = False
+    st.session_state.last_feedback = ""
+    st.session_state.last_feedback_type = ""
+    st.session_state.show_explanation = False
     st.session_state.flash_type = None
-
-
-# ============================================================
-# MELTDOWN 🫠 POPUP
-# ============================================================
-
-if st.session_state.get("meltdown_popup"):
-
-    st.markdown(
-        """
-        <style>
-
-        @keyframes meltdownFloat {
-            0% { opacity: 0; transform: translate(100px, 20px) scale(0.65); }
-            15% { opacity: 1; transform: translate(0, 0) scale(1); }
-            55% { opacity: 1; transform: translate(-8px, -8px) scale(1.05); }
-            75% { opacity: 0.9; transform: translate(-15px, -15px) scale(1.02); }
-            100% { opacity: 0; transform: translate(-55px, -45px) scale(0.9); }
-        }
-
-        .meltdown-popup {
-            position: fixed;
-            right: 30px;
-            top: 50%;
-            z-index: 1000000;
-            pointer-events: none;
-            font-size: 72px;
-            line-height: 1;
-            animation: meltdownFloat 2s ease-out forwards;
-            filter: drop-shadow(0 5px 12px rgba(0, 0, 0, 0.25));
-        }
-
-        </style>
-
-        <div class="meltdown-popup">🫠</div>
-        """,
-        unsafe_allow_html=True
-    )
-
+    st.session_state.wrong_answer_streak = 0
     st.session_state.meltdown_popup = False
 
 
@@ -2668,12 +2755,21 @@ st.markdown(
 
 
 # ============================================================
-# MAIN TABS — REVIEW MISTAKES / QUIZ
+# MAIN NAVIGATION — ONLY THE ACTIVE SECTION IS RENDERED
 # ============================================================
 
-quiz_tab, review_tab = st.tabs(["📝 Quiz", "🔁 Review Incorrect Questions"])
+main_section = st.segmented_control(
+    "Main section",
+    ["📝 Quiz", "🔁 Review Incorrect Questions"],
+    default="📝 Quiz",
+    label_visibility="collapsed",
+    key="main_section",
+)
 
-with review_tab:
+if main_section is None:
+    main_section = "📝 Quiz"
+
+if main_section == "🔁 Review Incorrect Questions":
     st.subheader("🔁 Review Incorrect Questions")
     st.caption(
         "These are questions you have answered incorrectly at least once, "
@@ -2683,7 +2779,7 @@ with review_tab:
     )
 
     if st.button("↻ Refresh incorrect-question list", key="refresh_missed"):
-        st.rerun()
+        get_missed_questions.clear(st.session_state.participant_id)
 
     try:
         missed_questions = get_missed_questions(st.session_state.participant_id)
@@ -2695,14 +2791,13 @@ with review_tab:
     st.metric("Questions missed at least once", len(missed_questions))
 
     if missed_questions:
-        if st.button(
+        st.button(
             "▶ Practice all my incorrect questions",
             key="start_missed_practice",
             type="primary",
             use_container_width=True,
-        ):
-            start_missed_queue_in_session(st.session_state.participant_id)
-            st.rerun()
+            on_click=start_missed_practice_from_review,
+        )
 
         bank_names = sorted({
             BANKS_BY_ID[q["source_bank_id"]]["display_name"]
@@ -2735,7 +2830,7 @@ with review_tab:
         st.info("You have no incorrect answers in the currently available question banks.")
 
 
-with quiz_tab:
+else:
     # ============================================================
     # CURRENT QUIZ
     # ============================================================
@@ -2914,100 +3009,41 @@ with quiz_tab:
     # HISTORICAL QUESTION STATISTICS
     # ============================================================
 
-    try:
+    stats_key = (
+        st.session_state.participant_id,
+        effective_bank_id,
+        question_number,
+        st.session_state.queue_instance_id,
+    )
 
-        historical_stats = get_question_stats(
-            st.session_state.participant_id,
-            effective_bank_id,
-            question_number
-        )
+    if st.session_state.current_question_stats_key == stats_key:
+        historical_stats = st.session_state.current_question_stats
+    else:
+        try:
+            historical_stats = get_question_stats(
+                st.session_state.participant_id,
+                effective_bank_id,
+                question_number,
+            )
+        except Exception:
+            historical_stats = {
+                "attempts": 0,
+                "correct": 0,
+                "accuracy": 0,
+                "answers": {
+                    "A": 0,
+                    "B": 0,
+                    "C": 0,
+                    "D": 0,
+                    "E": 0,
+                },
+                "global_attempts": 0,
+                "global_correct": 0,
+                "global_accuracy": 0,
+            }
 
-    except Exception:
-
-        historical_stats = {
-            "attempts": 0,
-            "correct": 0,
-            "accuracy": 0,
-            "answers": {
-                "A": 0,
-                "B": 0,
-                "C": 0,
-                "D": 0,
-                "E": 0
-            },
-            "global_attempts": 0,
-            "global_correct": 0,
-            "global_accuracy": 0,
-        }
-
-    historical_attempts = historical_stats["attempts"]
-    historical_accuracy = historical_stats["accuracy"]
-
-    global_attempts = historical_stats["global_attempts"]
-    global_accuracy = historical_stats["global_accuracy"]
-
-
-    if st.session_state.last_feedback:
-
-        if historical_attempts > 0:
-
-            distribution_parts = []
-
-            for letter in ["A", "B", "C", "D", "E"]:
-
-                count = historical_stats["answers"].get(
-                    letter,
-                    0
-                )
-
-                percentage = (
-                    count / historical_attempts * 100
-                )
-
-                distribution_parts.append(
-                    f"{letter}: {percentage:.0f}%"
-                )
-
-            if global_attempts > 0:
-
-                st.caption(
-                    f"Your previous attempts: "
-                    f"**{historical_attempts}** | "
-                    f"Your historical accuracy: "
-                    f"**{historical_accuracy:.0f}%** | "
-                    f"Global historical accuracy: "
-                    f"**{global_accuracy:.0f}%** | "
-                    f"Previously selected: "
-                    f"{' '.join(distribution_parts)}"
-                )
-
-            else:
-
-                st.caption(
-                    f"Your previous attempts: "
-                    f"**{historical_attempts}** | "
-                    f"Your historical accuracy: "
-                    f"**{historical_accuracy:.0f}%** | "
-                    "Global historical accuracy: No previous attempts"
-                )
-
-        else:
-
-            if global_attempts > 0:
-
-                st.caption(
-                    "Your previous attempts: **none** | "
-                    f"Global historical accuracy: "
-                    f"**{global_accuracy:.0f}%**"
-                )
-
-            else:
-
-                st.caption(
-                    "Your previous attempts: none | "
-                    "Global historical accuracy: no attempts yet"
-                )
-
+        st.session_state.current_question_stats_key = stats_key
+        st.session_state.current_question_stats = historical_stats
 
     # ============================================================
     # REPORT / REMOVE ROW
@@ -3155,6 +3191,9 @@ with quiz_tab:
         crossed_letters=crossed_letters,
         current_correct=st.session_state.current_correct,
         correct_letter=question["correct_letter"],
+        question_identity=(
+            f"{st.session_state.participant_id}_{component_key}"
+        ),
         key=component_key,
         default={
             "event_id": None,
@@ -3236,8 +3275,46 @@ with quiz_tab:
                     st.exception(error)
                     st.stop()
 
-                if is_correct:
+                # Update the in-session copy immediately, so the
+                # statistics shown below include this attempt without
+                # making another database request or forcing a rerun.
+                historical_stats["attempts"] += 1
+                historical_stats["answers"][selected_letter] = (
+                    historical_stats["answers"].get(selected_letter, 0) + 1
+                )
 
+                if is_correct:
+                    historical_stats["correct"] += 1
+
+                historical_stats["accuracy"] = (
+                    historical_stats["correct"]
+                    / historical_stats["attempts"] * 100
+                    if historical_stats["attempts"]
+                    else 0
+                )
+
+                historical_stats["global_attempts"] += 1
+                if is_correct:
+                    historical_stats["global_correct"] += 1
+
+                historical_stats["global_accuracy"] = (
+                    historical_stats["global_correct"]
+                    / historical_stats["global_attempts"] * 100
+                    if historical_stats["global_attempts"]
+                    else 0
+                )
+
+                # Keep the just-updated object in session state, but
+                # invalidate the shared cache so a future visit to this
+                # question reads the saved database values.
+                st.session_state.current_question_stats = historical_stats
+                get_question_stats.clear(
+                    st.session_state.participant_id,
+                    effective_bank_id,
+                    question_number,
+                )
+
+                if is_correct:
                     st.session_state.current_correct = True
                     st.session_state.last_feedback = "✓ Correct!"
                     st.session_state.last_feedback_type = "correct"
@@ -3246,27 +3323,161 @@ with quiz_tab:
                     st.session_state.wrong_answer_streak = 0
                     st.session_state.meltdown_popup = False
 
-                else:
+                    # The sidebar progress panel will refresh on the
+                    # next normal rerun (e.g. when Next is clicked).
+                    get_bank_progress_summary.clear(
+                        st.session_state.participant_id,
+                        effective_bank_id,
+                    )
 
+                else:
                     st.session_state.last_feedback = (
                         "✗ Incorrect — try again."
                     )
-
                     st.session_state.last_feedback_type = "incorrect"
                     st.session_state.flash_type = "incorrect"
-
                     st.session_state.wrong_answer_streak += 1
+
+                    # The review list is only loaded when its section is
+                    # open, so clearing this is cheap and keeps it fresh.
+                    get_missed_questions.clear(
+                        st.session_state.participant_id
+                    )
 
                     if st.session_state.wrong_answer_streak >= 2:
                         st.session_state.meltdown_popup = True
 
-                st.rerun()
+            # Right-click cross-outs are handled entirely inside the
+            # browser component. They are included in the next answer
+            # event, but do not trigger their own Streamlit rerun.
 
-            # For "toggle_crossout", there is intentionally no
-            # answer-submission logic here. The component has already
-            # updated its visual state and Streamlit stores that state
-            # under component_key.
 
+    # ============================================================
+    # ANSWER FLASH
+    # ============================================================
+
+    if st.session_state.get("flash_type"):
+
+        if st.session_state.flash_type == "correct":
+            flash_color = "rgba(0, 200, 0, 0.40)"
+        else:
+            flash_color = "rgba(255, 0, 0, 0.40)"
+
+        st.markdown(
+            f"""
+            <style>
+
+            @keyframes answerFlash {{
+                0% {{ opacity: 0; }}
+                20% {{ opacity: 1; }}
+                60% {{ opacity: 1; }}
+                100% {{ opacity: 0; }}
+            }}
+
+            .answer-flash {{
+                position: fixed;
+                top: 0;
+                left: 0;
+                width: 100vw;
+                height: 100vh;
+                background: {flash_color};
+                z-index: 999999;
+                pointer-events: none;
+                animation: answerFlash 0.65s ease-out forwards;
+            }}
+
+            </style>
+
+            <div class="answer-flash"></div>
+            """,
+            unsafe_allow_html=True
+        )
+
+        st.session_state.flash_type = None
+
+
+    # ============================================================
+    # MELTDOWN 🫠 POPUP
+    # ============================================================
+
+    if st.session_state.get("meltdown_popup"):
+
+        st.markdown(
+            """
+            <style>
+
+            @keyframes meltdownFloat {
+                0% { opacity: 0; transform: translate(100px, 20px) scale(0.65); }
+                15% { opacity: 1; transform: translate(0, 0) scale(1); }
+                55% { opacity: 1; transform: translate(-8px, -8px) scale(1.05); }
+                75% { opacity: 0.9; transform: translate(-15px, -15px) scale(1.02); }
+                100% { opacity: 0; transform: translate(-55px, -45px) scale(0.9); }
+            }
+
+            .meltdown-popup {
+                position: fixed;
+                right: 30px;
+                top: 50%;
+                z-index: 1000000;
+                pointer-events: none;
+                font-size: 72px;
+                line-height: 1;
+                animation: meltdownFloat 2s ease-out forwards;
+                filter: drop-shadow(0 5px 12px rgba(0, 0, 0, 0.25));
+            }
+
+            </style>
+
+            <div class="meltdown-popup">🫠</div>
+            """,
+            unsafe_allow_html=True
+        )
+
+        st.session_state.meltdown_popup = False
+
+
+
+    # ============================================================
+    # UPDATED HISTORICAL QUESTION STATISTICS
+    # ============================================================
+
+    historical_attempts = historical_stats["attempts"]
+    historical_accuracy = historical_stats["accuracy"]
+    global_attempts = historical_stats["global_attempts"]
+    global_accuracy = historical_stats["global_accuracy"]
+
+    if st.session_state.last_feedback:
+        if historical_attempts > 0:
+            distribution_parts = []
+
+            for letter in ["A", "B", "C", "D", "E"]:
+                count = historical_stats["answers"].get(letter, 0)
+                percentage = count / historical_attempts * 100
+                distribution_parts.append(f"{letter}: {percentage:.0f}%")
+
+            if global_attempts > 0:
+                st.caption(
+                    f"Your previous attempts: **{historical_attempts}** | "
+                    f"Your historical accuracy: **{historical_accuracy:.0f}%** | "
+                    f"Global historical accuracy: **{global_accuracy:.0f}%** | "
+                    f"Previously selected: {' '.join(distribution_parts)}"
+                )
+            else:
+                st.caption(
+                    f"Your previous attempts: **{historical_attempts}** | "
+                    f"Your historical accuracy: **{historical_accuracy:.0f}%** | "
+                    "Global historical accuracy: No previous attempts"
+                )
+        elif global_attempts > 0:
+            st.caption(
+                "Your previous attempts: **none** | "
+                f"Global historical accuracy: **{global_accuracy:.0f}%**"
+            )
+        else:
+            st.caption(
+                "Your previous attempts: none | "
+                "Global historical accuracy: no attempts yet"
+            )
 
     # ============================================================
     # FEEDBACK
@@ -3319,23 +3530,9 @@ with quiz_tab:
             else "Next Question →"
         )
 
-        if st.button(
+        st.button(
             next_button_text,
             type="primary",
-            use_container_width=True
-        ):
-
-            if is_last_in_queue:
-                st.session_state.quiz_complete = True
-            else:
-                st.session_state.current_index += 1
-
-            st.session_state.current_correct = False
-            st.session_state.last_feedback = ""
-            st.session_state.last_feedback_type = ""
-            st.session_state.show_explanation = False
-            st.session_state.flash_type = None
-            st.session_state.wrong_answer_streak = 0
-            st.session_state.meltdown_popup = False
-
-            st.rerun()
+            use_container_width=True,
+            on_click=advance_to_next_question,
+        )
