@@ -3365,12 +3365,15 @@ else:
                     if st.session_state.wrong_answer_streak >= 2:
                         st.session_state.meltdown_popup = True
 
-                # This changes a component argument on the automatic
-                # rerun caused by setComponentValue. The iframe then
-                # receives a definite acknowledgement and clears its
-                # pending-click guard. Without this, an incorrect first
-                # answer can leave answerPending stuck at True.
+                # Increment the acknowledgement revision after Python has
+                # saved and processed the answer. The component was already
+                # rendered earlier in this run, so it cannot receive this new
+                # value until Streamlit performs another run. Force that run
+                # now: the iframe will then see the changed revision and clear
+                # answerPending. The processed-event guard above prevents the
+                # same click from being saved a second time on that rerun.
                 st.session_state.answer_response_revision += 1
+                st.rerun()
 
             # Right-click cross-outs are handled entirely inside the
             # browser component. They are included in the next answer
